@@ -1,0 +1,26 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Vobiz Voice-Authorized Incident & Action Agent
+# requirements.txt — pip-installable dependencies (Python 3.11+)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# LiveKit Agents framework (v1.0+) with Silero VAD
+livekit-agents[silero]>=1.0.0
+
+# LiveKit server-side API (SIP, Room management, Agent Dispatch)
+livekit-api>=0.7.0
+
+# LLM: Google Gemini 2.5 Flash (free via Google AI Studio)
+livekit-plugins-google>=0.3.0
+
+# STT + TTS: Deepgram Nova-3 / Aura-2 (free signup credits)
+livekit-plugins-deepgram>=0.6.0
+
+# Demo target microservice
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+
+# HTTP client for health checks and recovery calls
+httpx>=0.27.0
+
+# Environment variable loading
+python-dotenv>=1.0.0

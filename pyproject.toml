@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=72", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "vobiz-incident-agent"
+version = "0.1.0"
+description = "AI voice on-call engineer: LiveKit Agents + Vobiz SIP Trunking + DTMF 2FA"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+keywords = ["livekit", "voice-agent", "sip", "incident-response", "vobiz", "dtmf"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Communications :: Telephony",
+]
+dependencies = [
+    "livekit-agents[silero]>=1.0.0",
+    "livekit-api>=0.7.0",
+    "livekit-plugins-google>=0.3.0",
+    "livekit-plugins-deepgram>=0.6.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "httpx>=0.27.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.scripts]
+# Start the agent worker
+vobiz-agent     = "src.agent:__main__"
+# Trigger an incident call
+vobiz-trigger   = "src.trigger_call:main"
+# Start the mock service
+vobiz-mock      = "src.mock_service:__main__"
+# Start the watchdog
+vobiz-watchdog  = "src.watchdog:main"
+
+[project.urls]
+Homepage   = "https://github.com/your-org/vobiz-incident-agent"
+Repository = "https://github.com/your-org/vobiz-incident-agent"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+# ── Ruff linting ──────────────────────────────────────────────────────────────
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+# ── Mypy ─────────────────────────────────────────────────────────────────────
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
