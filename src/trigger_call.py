@@ -38,6 +38,7 @@ LIVEKIT_API_SECRET: str = os.environ["LIVEKIT_API_SECRET"]
 VOBIZ_TRUNK_ID: str = os.getenv("VOBIZ_OUTBOUND_TRUNK_ID", "")
 ALERT_PHONE: str = os.getenv("ALERT_PHONE_NUMBER", "")
 CALLER_ID: str = os.getenv("CALLER_ID", "+10000000000")  # from-number / Caller ID
+AGENT_NAME: str = os.getenv("AGENT_NAME", "vobiz-incident-agent")  # must match agent.py
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -85,7 +86,7 @@ async def _dispatch_agent(
     try:
         await lk.agent_dispatch.create_dispatch(
             lk_api.CreateAgentDispatchRequest(
-                agent_name="vobiz-incident-agent",
+                agent_name=AGENT_NAME,
                 room=room_name,
             )
         )

@@ -42,11 +42,10 @@ log = logging.getLogger("vobiz.watchdog")
 TRIGGER_SCRIPT: Path = Path(__file__).parent / "trigger_call.py"
 
 
-async def poll_once(url: str) -> tuple[bool, str]:
+async def poll_once(client: httpx.AsyncClient, url: str) -> tuple[bool, str]:
     """Return (is_healthy, error_detail)."""
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(url)
+        resp = await client.get(url, timeout=5.0)
         if resp.status_code == 200:
             return True, ""
         data = resp.json()
@@ -77,24 +76,26 @@ async def run_watchdog(interval: int, simulate: bool) -> None:
 
     incident_active = False
 
-    while True:
-        is_healthy, error = await poll_once(health_url)
+    # One shared client for the whole watchdog run; closed on exit/Ctrl+C.
+    async with httpx.AsyncClient(timeout=5.0) as client:
+        while True:
+            is_healthy, error = await poll_once(client, health_url)
 
-        if is_healthy:
-            if incident_active:
-                log.info("✅ Service recovered — incident cleared.")
-                incident_active = False
+            if is_healthy:
+                if incident_active:
+                    log.info("✅ Service recovered — incident cleared.")
+                    incident_active = False
+                else:
+                    log.info("💚 Health check OK")
             else:
-                log.info("💚 Health check OK")
-        else:
-            if not incident_active:
-                log.error("💥 INCIDENT DETECTED: %s", error)
-                incident_active = True
-                fire_trigger(simulate=simulate, error_summary=error)
-            else:
-                log.warning("⚠️  Service still down: %s", error)
+                if not incident_active:
+                    log.error("💥 INCIDENT DETECTED: %s", error)
+                    incident_active = True
+                    fire_trigger(simulate=simulate, error_summary=error)
+                else:
+                    log.warning("⚠️  Service still down: %s", error)
 
-        await asyncio.sleep(interval)
+            await asyncio.sleep(interval)
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────

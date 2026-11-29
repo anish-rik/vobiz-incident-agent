@@ -149,7 +149,7 @@ LIVEKIT_API_KEY=APIxxxxxxxxxxxxxxx
 LIVEKIT_API_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 GOOGLE_API_KEY=AIzaSy...
 DEEPGRAM_API_KEY=...
-INCIDENT_PIN=1234
+INCIDENT_PIN=<your 4 digits>
 ```
 
 ---
@@ -383,17 +383,17 @@ Invoke-RestMethod -Method Post -Uri "http://localhost:8002/dtmf?digits=1234"
 ```
 
 ```text
-status dtmf_digits
------- -----------
-ok     1234
+status digits_entered
+------ --------------
+ok                 4
 
 ```
 
 **`Terminal 3` (Agent Verification & Remediation):**
 
 ```text
-14:13:54  [AGENT]     INFO      🔢 Console-HTTP DTMF: 1234  (accumulated: 1234)
-14:13:54  [AGENT]     INFO      DTMF PIN entry complete: 1234
+14:13:54  [AGENT]     INFO      🔢 Console-HTTP DTMF digit received (4/4 entered)
+14:13:54  [AGENT]     INFO      DTMF PIN entry complete (4 digits)
 14:13:55  [AGENT]     INFO      [Assistant]: "PIN verified. Initiating Payment Gateway recovery now. Service has been restored."
 
 ```
@@ -430,7 +430,9 @@ python src/trigger_call.py --summary "Manual test incident"
 ## Security Notes
 
 - **Never commit `.env`** — it's already in `.gitignore`.
-- The `INCIDENT_PIN` is enforced **server-side in Python state** — it's never spoken aloud or sent over the wire in plaintext.
+- `INCIDENT_PIN` has **no default**. The agent refuses to start unless it is set to exactly 4 digits in `.env`. It is compared in constant time and is never logged or spoken.
+- **Production:** the PIN is entered on the engineer's phone keypad and arrives as **SIP DTMF** on the Vobiz/LiveKit call. Enable TLS/SRTP on the SIP trunk if your provider supports it, because DTMF is otherwise not encrypted in transit.
+- **Demo only:** the console HTTP listener (`127.0.0.1:8002`, `console` mode) and the LiveKit data-channel `dtmf:` messages are loopback/sandbox fallbacks for testing without a phone. Do not rely on them in production: anyone who can publish to the room can send data-channel digits.
 - The agent enforces a **maximum of 2 wrong PIN attempts** before terminating the call.
 - In production, rotate your `INCIDENT_PIN` regularly and store it in a secrets manager (e.g., AWS Secrets Manager, GCP Secret Manager, HashiCorp Vault).
 

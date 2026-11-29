@@ -14,15 +14,18 @@ Environment variables (see .env.example):
   GOOGLE_API_KEY          — Gemini 2.5 Flash (free tier)
   DEEPGRAM_API_KEY        — Nova-3 STT + Aura-2 TTS (free credits)
   TARGET_SERVICE_URL      — default http://localhost:8001
-  INCIDENT_PIN            — 4-digit security PIN (default 1234)
+  INCIDENT_PIN            — 4-digit security PIN (REQUIRED, no default)
+  AGENT_NAME              — LiveKit dispatch name (default vobiz-incident-agent)
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,7 +59,22 @@ logging.basicConfig(
 log = logging.getLogger("vobiz.agent")
 
 TARGET_SERVICE_URL: str = os.getenv("TARGET_SERVICE_URL", "http://localhost:8001")
-INCIDENT_PIN: str = os.getenv("INCIDENT_PIN", "1234")
+AGENT_NAME: str = os.getenv("AGENT_NAME", "vobiz-incident-agent")
+
+
+def _load_incident_pin() -> str:
+    """Read INCIDENT_PIN from the environment. No default: fail fast if unusable."""
+    pin = os.getenv("INCIDENT_PIN", "").strip()
+    if not re.fullmatch(r"[0-9]{4}", pin):
+        # Never include the value itself in the message.
+        raise RuntimeError(
+            "INCIDENT_PIN is missing or invalid. Set it in .env to exactly 4 digits "
+            "(0-9). Refusing to start."
+        )
+    return pin
+
+
+INCIDENT_PIN: str = _load_incident_pin()
 MAX_PIN_RETRIES: int = 2  # allow 2 wrong guesses before hanging up
 
 
@@ -72,11 +90,42 @@ class IncidentState:
     remediation_executed: bool = False
     remediation_success: bool = False
     call_should_end: bool = False
+    http: httpx.AsyncClient | None = None  # shared client, created in entrypoint
 
 
 # ── DTMF helper ───────────────────────────────────────────────────────────────
 def _dtmf_matches_pin(state: IncidentState) -> bool:
-    return state.dtmf_digits == INCIDENT_PIN
+    return hmac.compare_digest(
+        state.dtmf_digits.encode("utf-8"),
+        INCIDENT_PIN.encode("utf-8"),
+    )
+
+
+# ── Recovery helper (single place that POSTs /recover) ───────────────────────
+async def _execute_recovery(state: IncidentState) -> tuple[str, str]:
+    """
+    POST /recover once. Returns (status, detail) where status is one of
+    "ok", "already" (a recovery is running or done) or "failed".
+    remediation_executed is reset to False on failure so a retry is possible.
+    """
+    if state.remediation_executed:
+        return "already", ""
+    if state.http is None:
+        return "failed", "HTTP client not initialised"
+
+    state.remediation_executed = True  # set before the first await: blocks double POST
+    try:
+        resp = await state.http.post(f"{TARGET_SERVICE_URL}/recover")
+        resp.raise_for_status()
+    except Exception as exc:  # noqa: BLE001
+        state.remediation_executed = False
+        log.error("Recovery failed: %s", exc)
+        return "failed", str(exc)
+
+    state.remediation_success = True
+    state.call_should_end = True
+    log.info("✅ Recovery successful (HTTP %s)", resp.status_code)
+    return "ok", ""
 
 
 # ── Function tools ────────────────────────────────────────────────────────────
@@ -121,60 +170,48 @@ async def restart_payment_service(context: RunContext[IncidentState]) -> str:
         )
 
     # ── Gate 2: DTMF PIN ─────────────────────────────────────────────────────
+    # Wrong-PIN attempts are counted ONLY in _verify_and_recover_on_pin (fired
+    # when 4 digits arrive). Here, no match just means "not entered yet".
     if not _dtmf_matches_pin(state):
-        entered = state.dtmf_digits if state.dtmf_digits else "<none>"
-        state.pin_retries += 1
-        log.warning(
-            "❌ PIN mismatch (attempt %d/%d). Entered: %s",
-            state.pin_retries,
-            MAX_PIN_RETRIES,
-            entered,
-        )
-        if state.pin_retries >= MAX_PIN_RETRIES:
-            state.call_should_end = True
+        if state.call_should_end:
             return (
                 "Maximum PIN attempts exceeded. For security, this call will now be terminated. "
                 "Please contact your security team."
             )
-        remaining = MAX_PIN_RETRIES - state.pin_retries
         return (
-            f"Incorrect PIN. You have {remaining} attempt(s) remaining. "
-            "Please enter your 4-digit PIN again on the keypad."
+            "Waiting for PIN. No valid PIN has been entered yet. Ask the engineer to enter "
+            "their 4-digit PIN on the keypad, and do not call this tool again until they have. "
+            "Wrong-PIN attempts are announced automatically."
         )
 
     # ── Both gates passed — execute recovery ─────────────────────────────────
     log.info("🔑 Both authorization gates passed. Executing recovery action …")
-    state.remediation_executed = True
-
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(f"{TARGET_SERVICE_URL}/recover")
-            resp.raise_for_status()
-        state.remediation_success = True
-        state.call_should_end = True
-        log.info("✅ Recovery successful: %s", resp.json())
+    status, detail = await _execute_recovery(state)
+    if status == "already":
         return (
-            "Recovery action executed successfully. "
-            "The Payment Gateway service has been restarted and is now healthy. "
-            "I will confirm health in just a moment and then end this call."
+            "Recovery was already executed. Do not run it again. "
+            "Use get_service_health() to confirm the service state."
         )
-    except httpx.HTTPError as exc:
-        log.error("Recovery HTTP error: %s", exc)
+    if status == "failed":
         return (
-            f"Recovery action failed with an HTTP error: {exc}. "
+            f"Recovery action failed: {detail}. "
             "Please investigate manually and try again."
         )
-    except Exception as exc:  # noqa: BLE001
-        log.error("Recovery unexpected error: %s", exc)
-        return f"Recovery action encountered an unexpected error: {exc}."
+    return (
+        "Recovery action executed successfully. "
+        "The Payment Gateway service has been restarted and is now healthy. "
+        "I will confirm health in just a moment and then end this call."
+    )
 
 
 @function_tool
-async def get_service_health() -> str:
+async def get_service_health(context: RunContext[IncidentState]) -> str:
     """Check the current health status of the Payment Gateway service."""
+    client = context.userdata.http
+    if client is None:
+        return "Health check unavailable: HTTP client not initialised."
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            resp = await client.get(f"{TARGET_SERVICE_URL}/health")
+        resp = await client.get(f"{TARGET_SERVICE_URL}/health", timeout=5.0)
         data = resp.json()
         if resp.status_code == 200:
             return f"Service is HEALTHY. Status: {data.get('status', 'ok')}."
@@ -246,14 +283,14 @@ async def _verify_and_recover_on_pin(
         return
 
     if not _dtmf_matches_pin(state):
-        entered = state.dtmf_digits
+        entered_count = len(state.dtmf_digits)
         state.pin_retries += 1
         state.dtmf_digits = ""
         log.warning(
-            "❌ PIN mismatch (attempt %d/%d). Entered: %s",
+            "❌ PIN mismatch (attempt %d/%d, %d digits entered)",
             state.pin_retries,
             MAX_PIN_RETRIES,
-            entered,
+            entered_count,
         )
         if state.pin_retries >= MAX_PIN_RETRIES:
             state.call_should_end = True
@@ -280,25 +317,18 @@ async def _verify_and_recover_on_pin(
         return
 
     log.info("🔑 Both authorization gates passed via DTMF. Executing recovery …")
-    state.remediation_executed = True
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(f"{TARGET_SERVICE_URL}/recover")
-            resp.raise_for_status()
-        state.remediation_success = True
-        state.call_should_end = True
-        log.info("✅ Recovery successful: %s", resp.json())
+    status, detail = await _execute_recovery(state)
+    if status == "ok":
         if session is not None:
             await session.say(
                 "PIN verified. The Payment Gateway service has been restarted and recovered. "
                 "Ending the call now.",
                 allow_interruptions=False,
             )
-    except Exception as exc:  # noqa: BLE001
-        log.error("Recovery failed: %s", exc)
+    elif status == "failed":
         if session is not None:
             await session.say(
-                f"PIN verified, but the recovery request failed: {exc}. "
+                f"PIN verified, but the recovery request failed: {detail}. "
                 "Please investigate manually.",
             )
 
@@ -343,13 +373,13 @@ def _apply_dtmf_text(
     if digits.isdigit():
         state.dtmf_digits += digits
         log.info(
-            "🔢 %s DTMF: %s  (accumulated: %s)",
+            "🔢 %s DTMF digit received (%d/%d entered)",
             source,
-            digits,
-            state.dtmf_digits,
+            len(state.dtmf_digits),
+            len(INCIDENT_PIN),
         )
         if len(state.dtmf_digits) >= len(INCIDENT_PIN):
-            log.info("DTMF PIN entry complete: %s", state.dtmf_digits)
+            log.info("DTMF PIN entry complete (%d digits)", len(state.dtmf_digits))
             asyncio.ensure_future(_verify_and_recover_on_pin(state, session))
 
 
@@ -434,7 +464,7 @@ async def _console_dtmf_listener(
                     )
 
                 resp_body = json.dumps(
-                    {"status": "ok", "dtmf_digits": state.dtmf_digits}
+                    {"status": "ok", "digits_entered": len(state.dtmf_digits)}
                 ).encode("utf-8")
                 status_line = "HTTP/1.1 200 OK"
             else:
@@ -480,6 +510,10 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
     log.info("Connected to room: %s", ctx.room.name)
 
+    # One shared HTTP client for this job; closed on job shutdown.
+    http = httpx.AsyncClient(timeout=10.0)
+    ctx.add_shutdown_callback(http.aclose)
+
     # Retrieve incident metadata from room or job metadata (JSON) if present
     incident_summary: str | None = None
     for meta_raw in (ctx.room.metadata, getattr(getattr(ctx, "job", None), "metadata", None)):
@@ -496,15 +530,14 @@ async def entrypoint(ctx: JobContext) -> None:
     if not incident_summary:
         incident_summary = "Payment gateway HTTP 500 timeout"
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(f"{TARGET_SERVICE_URL}/health")
+            resp = await http.get(f"{TARGET_SERVICE_URL}/health", timeout=3.0)
             if resp.status_code != 200:
                 data = resp.json()
                 incident_summary = data.get("error") or f"Payment gateway HTTP {resp.status_code} error"
         except Exception:
             pass
 
-    state = IncidentState(incident_summary=incident_summary)
+    state = IncidentState(incident_summary=incident_summary, http=http)
 
     # ── Build session ─────────────────────────────────────────────────────────
     session = AgentSession[IncidentState](
@@ -571,6 +604,6 @@ if __name__ == "__main__":
     cli.run_app(
         WorkerOptions(
             entrypoint_fnc=entrypoint,
-            agent_name=os.getenv("LIVEKIT_AGENT_NAME", ""),
+            agent_name=AGENT_NAME,
         ),
     )
