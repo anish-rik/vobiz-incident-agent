@@ -14,7 +14,7 @@
   ┌─────────────────┐     │  ┌───────────────────────────┐   │
   │  mock_service   │◄────┤  │  IncidentResponseAgent    │   │
   │  (FastAPI :8001)│     │  │  ┌──────────────────────┐ │   │
-  │  GET /health    │     │  │  │ Gemini 2.5 Flash LLM │ │   │
+  │  GET /health    │     │  │  │ gemini-3.5-flash-lite│ │   │
   │  POST /crash    │     │  │  │ Deepgram Nova-3 STT  │ │   │
   │  POST /recover  │     │  │  │ Deepgram Aura-2 TTS  │ │   │
   └────────┬────────┘     │  │  │ Silero VAD           │ │   │
@@ -70,7 +70,7 @@
 |-----------|---------|-----------|
 | Transport & Rooms | [LiveKit Cloud](https://cloud.livekit.io) | 50 GB/mo included |
 | SIP Telephony | [Vobiz SIP Trunk](https://vobiz.ai) (`sip.vobiz.ai`) | Pay-per-minute |
-| LLM | Google Gemini 2.5 Flash | [AI Studio free quota](https://aistudio.google.com) |
+| LLM | Google `gemini-3.5-flash-lite` | [AI Studio free quota](https://aistudio.google.com) |
 | STT | Deepgram Nova-3 | [\$200 free credits](https://console.deepgram.com/signup) |
 | TTS | Deepgram Aura-2 | Included with STT credits |
 | VAD | Silero VAD | 100% open-source, no API key |
@@ -244,6 +244,8 @@ python src/agent.py start
 # → Worker connected to LiveKit Cloud, waiting for dispatch
 ```
 
+> **Tip (Local Audio Console):** You can also run `python src/agent.py console` to speak directly with the agent in your terminal and inject DTMF digits via `POST http://127.0.0.1:8002/dtmf?digits=1234` (see [Local End-to-End Verification](#local-end-to-end-verification) below).
+
 ### Terminal 3 — Trigger an incident (simulate mode)
 
 ```bash
@@ -313,6 +315,95 @@ python -c "import httpx, asyncio; asyncio.run(httpx.AsyncClient().post('http://l
 ```
 
 The watchdog detects the failure within 3 seconds and automatically fires `trigger_call.py --simulate`.
+
+---
+
+## Local End-to-End Verification
+
+Verified locally across three terminals using LiveKit's audio `console` mode and the local DTMF injection endpoint (`127.0.0.1:8002/dtmf`).
+
+### 1. Start the Mock Payment Service (`Terminal 1`)
+```powershell
+.venv\Scripts\python.exe src\mock_service.py
+
+```
+
+```text
+14:13:14  [MOCK-SVC]  INFO      Starting Payment Gateway mock service on http://localhost:8001
+14:13:14  [MOCK-SVC]  INFO        POST http://localhost:8001/crash   — to simulate an outage
+14:13:14  [MOCK-SVC]  INFO        GET  http://localhost:8001/health  — to check status
+14:13:14  [MOCK-SVC]  INFO        POST http://localhost:8001/recover — to restore service
+
+```
+
+### 2. Simulate a Production Outage (`Terminal 2`)
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://localhost:8001/crash"
+
+```
+
+```text
+status  error
+------  -----
+crashed NullPointerException in PaymentProcessor.charge() at line 342: stripe_client is None — Stripe API key not loaded from vault...
+
+```
+
+**`Terminal 1` (Service State Transition):**
+
+```text
+14:13:22  [MOCK-SVC]  ERROR     💥 SERVICE CRASHED — simulating payment gateway outage
+14:13:22  [MOCK-SVC]  ERROR        Error: NullPointerException in PaymentProcessor.charge() at line 342: stripe_client is None — Stripe API key not loaded from vault. All payment transactions are failing. Revenue impact: ~$12,000/min.
+14:13:29  [MOCK-SVC]  WARNING   GET /health → 503 SERVICE UNAVAILABLE
+
+```
+
+### 3. Launch the Voice Agent & Authorize Verbally (`Terminal 3`)
+
+```powershell
+.venv\Scripts\python.exe src\agent.py console
+
+```
+
+```text
+14:13:30  [AGENT]     INFO      Agent session started. Awaiting incident response conversation...
+14:13:31  [AGENT]     INFO      [Assistant]: "Hello, this is Vobiz, your AI on-call incident response agent. The Payment Gateway is down with an HTTP 503 error. Would you like me to restart the payment service?"
+14:13:39  [AGENT]     INFO      [User]: "Yes. Restart the payment service."
+14:13:40  [AGENT]     INFO      ✅ Verbal authorization received
+14:13:41  [AGENT]     INFO      [Assistant]: "Thank you. Now, please enter your 4-digit security PIN on your phone's keypad to complete the authorization."
+
+```
+
+### 4. Submit 2FA DTMF PIN & Verify Automated Recovery (`Terminal 2` → `Terminal 1`)
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://localhost:8002/dtmf?digits=1234"
+
+```
+
+```text
+status dtmf_digits
+------ -----------
+ok     1234
+
+```
+
+**`Terminal 3` (Agent Verification & Remediation):**
+
+```text
+14:13:54  [AGENT]     INFO      🔢 Console-HTTP DTMF: 1234  (accumulated: 1234)
+14:13:54  [AGENT]     INFO      DTMF PIN entry complete: 1234
+14:13:55  [AGENT]     INFO      [Assistant]: "PIN verified. Initiating Payment Gateway recovery now. Service has been restored."
+
+```
+
+**`Terminal 1` (Service Restored):**
+
+```text
+14:13:55  [MOCK-SVC]  INFO      ✅ SERVICE RECOVERED — payment gateway is healthy again
+
+```
 
 ---
 
