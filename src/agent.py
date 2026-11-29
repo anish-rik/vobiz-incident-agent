@@ -35,14 +35,13 @@ from livekit.agents import (
     Agent,
     AgentSession,
     JobContext,
+    RunContext,
     RoomInputOptions,
     WorkerOptions,
     cli,
     function_tool,
-    get_job_context,
     llm,
 )
-from livekit.agents.voice import MetricsCollectedEvent
 from livekit.plugins import deepgram, google, silero
 
 # ── Environment & logging ─────────────────────────────────────────────────────
@@ -83,6 +82,7 @@ def _dtmf_matches_pin(state: IncidentState) -> bool:
 # ── Function tools ────────────────────────────────────────────────────────────
 @function_tool
 async def confirm_verbal_authorization(
+    context: RunContext[IncidentState],
     confirmed: Annotated[
         bool,
         "Set to true when the engineer explicitly says 'yes', 'confirm', 'approved', "
@@ -90,8 +90,7 @@ async def confirm_verbal_authorization(
     ],
 ) -> str:
     """Record that the engineer has verbally authorized the remediation action."""
-    ctx = get_job_context()
-    state: IncidentState = ctx.userdata["state"]
+    state: IncidentState = context.userdata
 
     if confirmed:
         state.verbal_confirmed = True
@@ -105,15 +104,14 @@ async def confirm_verbal_authorization(
 
 
 @function_tool
-async def restart_payment_service() -> str:
+async def restart_payment_service(context: RunContext[IncidentState]) -> str:
     """
     Execute the recovery action — restart the payment gateway service.
 
     STRICT GUARDRAIL: Both verbal confirmation AND correct DTMF PIN must be
     verified before this tool performs any action.
     """
-    ctx = get_job_context()
-    state: IncidentState = ctx.userdata["state"]
+    state: IncidentState = context.userdata
 
     # ── Gate 1: verbal confirmation ──────────────────────────────────────────
     if not state.verbal_confirmed:
@@ -232,13 +230,79 @@ NEVER reveal the expected PIN value."""
         """Called when agent enters the session — deliver opening message."""
         await self.session.say(
             "Hello, this is Vobiz, your AI on-call incident response agent. "
-            "I'm calling because we have a critical production incident. "
-            "Please stay on the line.",
+            f"We have a critical Payment Gateway outage: {self._state.incident_summary}. "
+            "Say yes or confirm if you want me to restart the payment service.",
             allow_interruptions=False,
         )
 
 
 # ── DTMF event handler ────────────────────────────────────────────────────────
+async def _verify_and_recover_on_pin(
+    state: IncidentState,
+    session: AgentSession | None = None,
+) -> None:
+    """Validate accumulated 4-digit DTMF PIN and trigger recovery if authorized."""
+    if state.remediation_executed:
+        return
+
+    if not _dtmf_matches_pin(state):
+        entered = state.dtmf_digits
+        state.pin_retries += 1
+        state.dtmf_digits = ""
+        log.warning(
+            "❌ PIN mismatch (attempt %d/%d). Entered: %s",
+            state.pin_retries,
+            MAX_PIN_RETRIES,
+            entered,
+        )
+        if state.pin_retries >= MAX_PIN_RETRIES:
+            state.call_should_end = True
+            if session is not None:
+                await session.say(
+                    "Maximum PIN attempts exceeded. For security, this call will now end.",
+                    allow_interruptions=False,
+                )
+        else:
+            remaining = MAX_PIN_RETRIES - state.pin_retries
+            if session is not None:
+                await session.say(
+                    f"Incorrect PIN. You have {remaining} attempt remaining. "
+                    "Please enter your 4-digit PIN again.",
+                )
+        return
+
+    if not state.verbal_confirmed:
+        log.info("🔑 PIN matched, awaiting verbal confirmation.")
+        if session is not None:
+            await session.say(
+                "PIN accepted. Please say yes or confirm to restart the payment service.",
+            )
+        return
+
+    log.info("🔑 Both authorization gates passed via DTMF. Executing recovery …")
+    state.remediation_executed = True
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(f"{TARGET_SERVICE_URL}/recover")
+            resp.raise_for_status()
+        state.remediation_success = True
+        state.call_should_end = True
+        log.info("✅ Recovery successful: %s", resp.json())
+        if session is not None:
+            await session.say(
+                "PIN verified. The Payment Gateway service has been restarted and recovered. "
+                "Ending the call now.",
+                allow_interruptions=False,
+            )
+    except Exception as exc:  # noqa: BLE001
+        log.error("Recovery failed: %s", exc)
+        if session is not None:
+            await session.say(
+                f"PIN verified, but the recovery request failed: {exc}. "
+                "Please investigate manually.",
+            )
+
+
 async def _handle_dtmf_event(
     event: rtc.SipDTMFReceived,
     state: IncidentState,
@@ -246,44 +310,167 @@ async def _handle_dtmf_event(
 ) -> None:
     """
     Accumulate DTMF digits from SIP phone keypad events.
-    Also accepts data-channel text events (format: 'dtmf:DIGIT') for browser testing.
     """
-    digit = event.digit
-    state.dtmf_digits += digit
-    log.info("🔢 DTMF received: %s  (accumulated: %s)", digit, state.dtmf_digits)
+    _apply_dtmf_text(event.digit, state, source="SIP", session=session)
 
-    # Give feedback after 4 digits
-    if len(state.dtmf_digits) == len(INCIDENT_PIN):
-        log.info("DTMF PIN entry complete: %s", state.dtmf_digits)
+
+def _apply_dtmf_text(
+    text: str,
+    state: IncidentState,
+    source: str = "input",
+    session: AgentSession | None = None,
+) -> None:
+    """
+    Parse DTMF text input ('dtmf:DIGIT', 'dtmf_clear', or raw digits like '1234')
+    and update IncidentState. Triggers PIN verification once 4 digits are collected.
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return
+
+    if cleaned == "dtmf_clear":
+        state.dtmf_digits = ""
+        log.info("🔢 DTMF digits cleared via %s", source)
+        return
+
+    if cleaned.startswith("dtmf:"):
+        digits = cleaned[5:].strip()
+    elif cleaned.isdigit():
+        digits = cleaned
+    else:
+        return
+
+    if digits.isdigit():
+        state.dtmf_digits += digits
+        log.info(
+            "🔢 %s DTMF: %s  (accumulated: %s)",
+            source,
+            digits,
+            state.dtmf_digits,
+        )
+        if len(state.dtmf_digits) >= len(INCIDENT_PIN):
+            log.info("DTMF PIN entry complete: %s", state.dtmf_digits)
+            asyncio.ensure_future(_verify_and_recover_on_pin(state, session))
 
 
 async def _handle_data_channel_dtmf(
     data_packet: rtc.DataPacket,
     state: IncidentState,
+    session: AgentSession | None = None,
 ) -> None:
     """
     Browser / sandbox fallback: accept text messages in format 'dtmf:DIGIT'
     or 'dtmf_clear' to reset, via the LiveKit data channel.
     """
     try:
-        text = data_packet.data.decode("utf-8").strip()
+        text = data_packet.data.decode("utf-8")
     except Exception:
         return
 
-    if text == "dtmf_clear":
-        state.dtmf_digits = ""
-        log.info("🔢 DTMF digits cleared via data channel")
-        return
+    _apply_dtmf_text(text, state, source="Data-channel", session=session)
 
-    if text.startswith("dtmf:"):
-        digit = text[5:].strip()
-        if digit.isdigit() and len(digit) == 1:
-            state.dtmf_digits += digit
-            log.info(
-                "🔢 Data-channel DTMF: %s  (accumulated: %s)",
-                digit,
-                state.dtmf_digits,
-            )
+
+async def _console_dtmf_listener(
+    state: IncidentState,
+    shutdown_event: asyncio.Event,
+    session: AgentSession | None = None,
+) -> None:
+    """
+    Lightweight asyncio HTTP server on 127.0.0.1:8002 for `console` mode
+    (since LiveKit's console TUI captures sys.stdin in raw mode).
+
+    Accepts POST /dtmf with either:
+      - Query string: POST http://127.0.0.1:8002/dtmf?digits=1234
+      - JSON body:    POST http://127.0.0.1:8002/dtmf  {"digits": "1234"}
+    """
+    from urllib.parse import parse_qs, urlparse
+
+    async def _handle_client(
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        try:
+            raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5.0)
+            head_text = raw_head.decode("utf-8", errors="replace")
+            lines = head_text.split("\r\n")
+            request_line = lines[0].split(" ")
+            if len(request_line) < 2:
+                writer.close()
+                return
+
+            method, target = request_line[0].upper(), request_line[1]
+            content_length = 0
+            for hdr in lines[1:]:
+                if hdr.lower().startswith("content-length:"):
+                    try:
+                        content_length = int(hdr.split(":", 1)[1].strip())
+                    except ValueError:
+                        content_length = 0
+
+            body_bytes = b""
+            if content_length > 0:
+                body_bytes = await asyncio.wait_for(
+                    reader.readexactly(content_length),
+                    timeout=5.0,
+                )
+
+            parsed = urlparse(target)
+            if method == "POST" and parsed.path == "/dtmf":
+                digits = parse_qs(parsed.query).get("digits", [""])[0]
+                if not digits and body_bytes:
+                    try:
+                        payload = json.loads(body_bytes.decode("utf-8"))
+                        if isinstance(payload, dict) and "digits" in payload:
+                            digits = str(payload["digits"])
+                    except Exception:
+                        pass
+
+                if digits:
+                    _apply_dtmf_text(
+                        digits,
+                        state,
+                        source="Console-HTTP",
+                        session=session,
+                    )
+
+                resp_body = json.dumps(
+                    {"status": "ok", "dtmf_digits": state.dtmf_digits}
+                ).encode("utf-8")
+                status_line = "HTTP/1.1 200 OK"
+            else:
+                resp_body = json.dumps(
+                    {"error": "Use POST /dtmf?digits=1234 or JSON {\"digits\": \"1234\"}"}
+                ).encode("utf-8")
+                status_line = "HTTP/1.1 404 Not Found"
+
+            response = (
+                f"{status_line}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Content-Length: {len(resp_body)}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("utf-8") + resp_body
+            writer.write(response)
+            await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_server(_handle_client, "127.0.0.1", 8002)
+    log.info(
+        "⌨️  Console DTMF HTTP server listening on http://127.0.0.1:8002/dtmf "
+        "(POST ?digits=1234 or {\"digits\": \"1234\"})"
+    )
+    try:
+        await shutdown_event.wait()
+    finally:
+        server.close()
+        await server.wait_closed()
+        log.info("Console DTMF HTTP server closed.")
 
 
 # ── Job entrypoint ────────────────────────────────────────────────────────────
@@ -293,25 +480,40 @@ async def entrypoint(ctx: JobContext) -> None:
     await ctx.connect()
     log.info("Connected to room: %s", ctx.room.name)
 
-    # Retrieve incident metadata from room metadata (JSON) if present
-    incident_summary = "Payment Gateway is down — please investigate immediately."
-    try:
-        meta_raw = ctx.room.metadata or ""
-        if meta_raw:
+    # Retrieve incident metadata from room or job metadata (JSON) if present
+    incident_summary: str | None = None
+    for meta_raw in (ctx.room.metadata, getattr(getattr(ctx, "job", None), "metadata", None)):
+        if not meta_raw:
+            continue
+        try:
             meta = json.loads(meta_raw)
-            incident_summary = meta.get("incident_summary", incident_summary)
-    except (json.JSONDecodeError, AttributeError):
-        pass
+            if isinstance(meta, dict) and meta.get("incident_summary"):
+                incident_summary = meta["incident_summary"]
+                break
+        except (json.JSONDecodeError, TypeError, AttributeError):
+            pass
+
+    if not incident_summary:
+        incident_summary = "Payment gateway HTTP 500 timeout"
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(f"{TARGET_SERVICE_URL}/health")
+            if resp.status_code != 200:
+                data = resp.json()
+                incident_summary = data.get("error") or f"Payment gateway HTTP {resp.status_code} error"
+        except Exception:
+            pass
 
     state = IncidentState(incident_summary=incident_summary)
-    ctx.userdata["state"] = state
 
     # ── Build session ─────────────────────────────────────────────────────────
-    session = AgentSession(
+    session = AgentSession[IncidentState](
         stt=deepgram.STT(model="nova-3"),
-        llm=google.LLM(model="gemini-2.5-flash"),
+        llm=google.LLM(model="gemini-3.5-flash-lite"),
         tts=deepgram.TTS(model="aura-2-asteria-en"),
         vad=silero.VAD.load(),
+        userdata=state,
+        preemptive_generation=False,
     )
 
     # ── Wire DTMF events ──────────────────────────────────────────────────────
@@ -321,17 +523,36 @@ async def entrypoint(ctx: JobContext) -> None:
 
     @ctx.room.on("data_received")
     def on_data_received(packet: rtc.DataPacket) -> None:
-        asyncio.ensure_future(_handle_data_channel_dtmf(packet, state))
+        asyncio.ensure_future(_handle_data_channel_dtmf(packet, state, session))
+
+    # ── Shutdown event: fires on room disconnect, session close, or call_should_end
+    shutdown_event = asyncio.Event()
+
+    @ctx.room.on("disconnected")
+    def on_room_disconnected(*_args) -> None:
+        log.info("Room disconnected — signalling shutdown.")
+        shutdown_event.set()
+
+    @session.on("close")
+    def on_session_close(*_args) -> None:
+        log.info("Agent session closed — signalling shutdown.")
+        shutdown_event.set()
 
     # ── Watch for call_should_end ─────────────────────────────────────────────
     async def _end_call_monitor() -> None:
-        while not state.call_should_end:
+        while not state.call_should_end and not shutdown_event.is_set():
             await asyncio.sleep(1)
-        log.info("Call-end flag set — terminating session in 5 s …")
-        await asyncio.sleep(5)
-        await session.aclose()
+        if state.call_should_end:
+            log.info("Call-end flag set — terminating session in 5 s …")
+            await asyncio.sleep(5)
+            await session.aclose()
+            await asyncio.sleep(2)
+            shutdown_event.set()
 
     asyncio.ensure_future(_end_call_monitor())
+
+    if "console" in sys.argv:
+        asyncio.ensure_future(_console_dtmf_listener(state, shutdown_event, session))
 
     # ── Start session ─────────────────────────────────────────────────────────
     await session.start(
@@ -341,7 +562,7 @@ async def entrypoint(ctx: JobContext) -> None:
     )
 
     log.info("Agent session started. Awaiting incident response conversation …")
-    await session.wait_for_session_to_end()
+    await shutdown_event.wait()
     log.info("Session ended cleanly.")
 
 
@@ -350,6 +571,6 @@ if __name__ == "__main__":
     cli.run_app(
         WorkerOptions(
             entrypoint_fnc=entrypoint,
-            agent_name="vobiz-incident-agent",
+            agent_name=os.getenv("LIVEKIT_AGENT_NAME", ""),
         ),
     )
