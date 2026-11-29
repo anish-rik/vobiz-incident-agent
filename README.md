@@ -115,7 +115,7 @@ vobiz-incident-agent/
 
 **Windows (PowerShell):**
 ```powershell
-git clone https://github.com/your-org/vobiz-incident-agent.git
+git clone https://github.com/anish-rik/vobiz-incident-agent.git
 cd vobiz-incident-agent
 python -m venv .venv
 .venv\Scripts\Activate.ps1
@@ -123,7 +123,7 @@ python -m venv .venv
 
 **macOS / Linux (zsh / bash):**
 ```bash
-git clone https://github.com/your-org/vobiz-incident-agent.git
+git clone https://github.com/anish-rik/vobiz-incident-agent.git
 cd vobiz-incident-agent
 python3 -m venv .venv
 source .venv/bin/activate

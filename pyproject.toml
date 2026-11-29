@@ -41,8 +41,8 @@ vobiz-mock      = "src.mock_service:__main__"
 vobiz-watchdog  = "src.watchdog:main"
 
 [project.urls]
-Homepage   = "https://github.com/your-org/vobiz-incident-agent"
-Repository = "https://github.com/your-org/vobiz-incident-agent"
+Homepage   = "https://github.com/anish-rik/vobiz-incident-agent"
+Repository = "https://github.com/anish-rik/vobiz-incident-agent"
 
 [tool.setuptools.packages.find]
 where = ["."]

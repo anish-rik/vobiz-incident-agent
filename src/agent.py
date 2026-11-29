@@ -308,9 +308,9 @@ async def entrypoint(ctx: JobContext) -> None:
 
     # ── Build session ─────────────────────────────────────────────────────────
     session = AgentSession(
-        stt=deepgram.STT(model="nova-2"),
-        llm=google.LLM(model="gemini-2.0-flash-exp"),
-        tts=deepgram.TTS(model="aura-asteria-en"),
+        stt=deepgram.STT(model="nova-3"),
+        llm=google.LLM(model="gemini-2.5-flash"),
+        tts=deepgram.TTS(model="aura-2-asteria-en"),
         vad=silero.VAD.load(),
     )
 
@@ -348,5 +348,8 @@ async def entrypoint(ctx: JobContext) -> None:
 # ── Worker bootstrap ──────────────────────────────────────────────────────────
 if __name__ == "__main__":
     cli.run_app(
-        WorkerOptions(entrypoint_fnc=entrypoint),
+        WorkerOptions(
+            entrypoint_fnc=entrypoint,
+            agent_name="vobiz-incident-agent",
+        ),
     )
