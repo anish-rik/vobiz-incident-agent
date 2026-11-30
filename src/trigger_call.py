@@ -170,6 +170,15 @@ async def _print_browser_instructions(room_name: str) -> None:
     log.info("=" * 60)
 
 
+def _has_valid_sip_config(trunk_id: str, phone_number: str) -> bool:
+    """Return True if VOBIZ_OUTBOUND_TRUNK_ID and ALERT_PHONE_NUMBER are configured."""
+    if not trunk_id or "xxxx" in trunk_id.lower():
+        return False
+    if not phone_number or phone_number == "+10000000000":
+        return False
+    return True
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 async def run(simulate: bool, incident_summary: str) -> None:
     room_name = _make_room_name()
@@ -183,6 +192,12 @@ async def run(simulate: bool, incident_summary: str) -> None:
         await _dispatch_agent(lk, room_name)
 
         if simulate:
+            await _print_browser_instructions(room_name)
+        elif not _has_valid_sip_config(VOBIZ_TRUNK_ID, ALERT_PHONE):
+            log.warning(
+                "VOBIZ_OUTBOUND_TRUNK_ID or ALERT_PHONE_NUMBER is missing/placeholder — "
+                "skipping CreateSIPParticipant and falling back to browser/sandbox mode."
+            )
             await _print_browser_instructions(room_name)
         else:
             await _place_sip_call(
